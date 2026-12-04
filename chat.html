@@ -11,15 +11,11 @@ async function send(){
  document.getElementById('msg').value=''; c.innerHTML+=`<div class="b" id="t">soch raha...</div>`;
  try{
   const r=await fetch('/v1/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({user_id:uid,message:m})});
-  const txt=await r.text();
-  console.log('STATUS',r.status,txt.slice(0,500));
-  let j={}; try{j=JSON.parse(txt)}catch(e){throw new Error('Server se JSON nahi aaya: '+txt.slice(0,200))}
+  const txt=await r.text(); console.log('STATUS',r.status);
+  let j={}; try{j=JSON.parse(txt)}catch(e){throw new Error('Server hang: '+txt.slice(0,200))}
   if(!r.ok) throw new Error('HTTP '+r.status+': '+(j.detail||txt.slice(0,200)));
   document.getElementById('t').remove();
-  c.innerHTML+=`<div class="b">${j.answer||'empty'}<br><span class="small">${(j.used_memories||[]).map(x=>x.content).join(' | ').slice(0,180)}</span></div>`;
- }catch(e){
-  console.error(e);
-  const t=document.getElementById('t'); if(t) t.innerHTML='Error: '+e.message+'<br><span class=small>F12 Console dekho</span>';
- }
+  c.innerHTML+=`<div class="b">${j.answer}<br><span class="small">${(j.used_memories||[]).map(x=>x.content).join(' | ').slice(0,180)}</span></div>`;
+ }catch(e){ const t=document.getElementById('t'); if(t) t.innerHTML='Error: '+e.message; }
 }
 </script></div></body></html>
