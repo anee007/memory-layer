@@ -172,6 +172,9 @@ class SearchReq(BaseModel): user_id: str; query: str; top_k: int=5
 class ChatReq(BaseModel): user_id: str; message: str
 class FbReq(BaseModel): user_id: str; query: str; memory_id: str; label: int
 
+@app.get("/")
+def root():
+    return {"status": "V6 prod running, open /demo or /docs"}
 @app.get("/health")
 def health(): return {"status":"V6 prod running"}
 
