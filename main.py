@@ -177,6 +177,19 @@ def root():
     return {"status": "V6 prod running, open /demo or /docs"}
 @app.get("/health")
 def health(): return {"status":"V6 prod running"}
+@app.get("/debug/env")
+def debug_env():
+    db = os.getenv("DATABASE_URL") or ""
+    return {
+        "has_DATABASE_URL": bool(db),
+        "has_GEMINI": bool(os.getenv("GEMINI_API_KEY")),
+        "has_GROQ": bool(os.getenv("GROQ_API_KEY")),
+        "db_start": db[:25]  # password nahi dikhega
+    }
+
+@app.get("/")
+def root():
+    return {"status": "V6 prod running, open /demo or /docs"}    
 
 @app.get("/demo", response_class=HTMLResponse)
 def demo_page():
