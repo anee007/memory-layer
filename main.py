@@ -204,7 +204,20 @@ def debug_emb(q: str = "test"):
         return {"ok": True, "len": len(emb)}
     except Exception as e:
         import traceback; traceback.print_exc()
-        return {"ok": False, "error": str(e)[:1000]}    
+        return {"ok": False, "error": str(e)[:1000]}
+
+@app.get("/debug/llm")
+def debug_llm2():
+    try:
+        from fastapi import Query
+        txt,model,err=raw_generate("Say hi in one word")
+        if txt: return {"ok": True, "model": model, "text": txt}
+        return {"ok": False, "error": err}
+    except Exception as e:
+        import traceback; traceback.print_exc()
+        return {"ok": False, "error": str(e)[:1000]}
+
+
 
 @app.get("/")
 def root():
