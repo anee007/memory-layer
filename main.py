@@ -186,6 +186,25 @@ def debug_env():
         "has_GROQ": bool(os.getenv("GROQ_API_KEY")),
         "db_start": db[:25]  # password nahi dikhega
     }
+@app.get("/debug/db")
+def debug_db():
+    try:
+        conn=get_conn(); cur=conn.cursor()
+        cur.execute("SELECT count(*) FROM memories")
+        c=cur.fetchone()[0]; cur.close(); conn.close()
+        return {"ok": True, "count": c}
+    except Exception as e:
+        import traceback; traceback.print_exc()
+        return {"ok": False, "error": str(e)[:1000]}
+
+@app.get("/debug/emb")
+def debug_emb(q: str = "test"):
+    try:
+        emb=get_embedding(q)
+        return {"ok": True, "len": len(emb)}
+    except Exception as e:
+        import traceback; traceback.print_exc()
+        return {"ok": False, "error": str(e)[:1000]}    
 
 @app.get("/")
 def root():
@@ -209,9 +228,13 @@ def add_memory(req: AddReq, x_api_key: str = Header(None)):
 
 @app.post("/v1/memory/search")
 def search_memory(req: SearchReq, x_api_key: str = Header(None)):
-    org=check_key(x_api_key)
-    real=req.user_id if req.user_id.startswith(org) else f"{org}_{req.user_id}"
-    return {"query":req.query,"results":search_internal(real,req.query,req.top_k)}
+    try:
+        org=check_key(x_api_key)
+        real=req.user_id if req.user_id.startswith(org) else f"{org}_{req.user_id}"
+        return {"query":req.query,"results":search_internal(real,req.query,req.top_k)}
+    except Exception as e:
+        import traceback; traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {str(e)[:500]}")
 
 @app.post("/v1/chat")
 def chat(req: ChatReq, bg: BackgroundTasks, x_api_key: str = Header(None)):
