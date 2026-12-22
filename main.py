@@ -1,13 +1,12 @@
 import os
 import uuid
-import re
 import httpx
 import asyncpg
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import List
 
 from fastapi import FastAPI, Request, BackgroundTasks, Query
-from fastapi.responses import JSONResponse, HTMLResponse, FileResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, HTMLResponse, PlainTextResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from dotenv import load_dotenv
@@ -38,13 +37,12 @@ def is_junk_memory(content: str):
     c = content.lower().strip()
     if c.endswith("?"):
         return True
-    bad = ["kaunsi","konsi","kaun si","kon si","which medicine","specific medicine","specific dawai","konsi davai","kaunsi dawai"]
+    bad = ["kaunsi","konsi","kaun si","kon si","which medicine","specific medicine","specific dawai","konsi davai","kaunsi dawai","should not be given a specific","kon si dawai"]
     if any(b in c for b in bad):
         return True
-    # dawai bola par naam hi nahi = junk
-    if "nahi deni" in c and not any(d in c for d in ["penicillin","amoxicillin","ampicillin","aspirin","diabetes","rct","dard","sugar","allergy"]):
+    # dawai bola par naam hi nahi = junk (deni / dene dono pakdo)
+    if "nahi den" in c and not any(d in c for d in ["penicillin","amoxicillin","ampicillin","aspirin","diabetes","rct","dard","sugar","allergy"]):
         return True
-    # bahut chhota ya generic
     if len(c.split()) < 3:
         return True
     return False
@@ -53,7 +51,7 @@ def is_junk_memory(content: str):
 async def get_pool():
     global _pool
     if _pool is None:
-        _pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
+        _pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5, statement_cache_size=0)
     return _pool
 
 @app.on_event("startup")
@@ -74,7 +72,6 @@ async def startup():
               status TEXT DEFAULT 'active'
             );
             """)
-            # status column missing ho to add karo
             try:
                 await con.execute("ALTER TABLE memories ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'active';")
             except:
@@ -115,7 +112,6 @@ async def get_embedding(text: str):
     text = text.strip()
     if not text:
         return [0.0]*768
-    # Gemini call
     if GEMINI_API_KEY:
         try:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent?key={GEMINI_API_KEY}"
@@ -132,14 +128,9 @@ async def get_embedding(text: str):
                         return vals
         except Exception as e:
             print("emb fail:", e)
-    # fallback hash (taaki search na ruke)
-    import hashlib
+    import hashlib, math
     h = hashlib.sha256(text.encode()).digest()
-    vec = []
-    for i in range(768):
-        vec.append(((h[i % 32] / 255.0) - 0.5))
-    # normalize
-    import math
+    vec = [((h[i % 32] / 255.0) - 0.5) for i in range(768)]
     n = math.sqrt(sum(x*x for x in vec)) or 1
     return [x/n for x in vec]
 
@@ -157,7 +148,6 @@ async def get_groq_model():
             )
             if r.status_code==200:
                 ids = [m["id"] for m in r.json().get("data", [])]
-                # prefer
                 for pref in ["openai/gpt-oss-20b","openai/gpt-oss-120b","llama-3.1-8b-instant","qwen/qwen3-32b"]:
                     if pref in ids:
                         _groq_model = pref
@@ -198,7 +188,6 @@ async def raw_generate(prompt: str, max_tokens=300):
 # ============ EXTRACT + SAVE ============
 async def decide_conflict_and_save(user_id: str, content: str, mtype: str, imp: float, emb: List[float]):
     pool = await get_pool()
-    # dedup + supersede check
     async with pool.acquire() as con:
         rows = await con.fetch("SELECT id, content, embedding::text as emb FROM memories WHERE user_id=$1 AND status='active' AND embedding IS NOT NULL LIMIT 50", user_id)
         for row in rows:
@@ -208,12 +197,10 @@ async def decide_conflict_and_save(user_id: str, content: str, mtype: str, imp: 
             sim = cosine(emb, old_emb)
             if sim > 0.92:
                 return {"skipped": "DUPLICATE"}
-            # SUPERSEDE Delhi -> Bangalore
             low_old = (row["content"] or "").lower()
             low_new = content.lower()
             if ("delhi" in low_old and "bangalore" in low_new) or ("delhi" in low_old and "bengaluru" in low_new):
                 await con.execute("UPDATE memories SET status='superseded' WHERE id=$1", row["id"])
-
     nid = uuid.uuid4()
     async with pool.acquire() as con:
         await con.execute(
@@ -223,7 +210,6 @@ async def decide_conflict_and_save(user_id: str, content: str, mtype: str, imp: 
     return {"id": str(nid)}
 
 async def extract_and_save(user_id: str, text: str):
-    # LLM se extract, STRICT DO NOT TRANSLATE
     prompt = f"""Tum memory extractor ho. Niche user text se facts nikalo.
 STRICT DO NOT TRANSLATE, Hinglish as-is rakho.
 Sawaal ko save mat karo (jo ? se end ho usko ignore karo).
@@ -232,18 +218,21 @@ Text: {text}"""
     try:
         out = await raw_generate(prompt, 400)
         import json
-        # json extract
-        s = out[out.find("["):out.rfind("]")+1] if "[" in out else "[]"
+        o = out.strip()
+        # ```json block hatao
+        if "```" in o:
+            # first [ to last ]
+            pass
+        s = o[o.find("["):o.rfind("]")+1] if "[" in o and "]" in o else "[]"
         items = json.loads(s) if s else []
     except:
         items = [{"content": text, "type": "episodic", "importance": 0.7}]
-
     saved = 0
     for item in items:
         try:
             content = (item.get("content") or "").strip()
             if not content or is_junk_memory(content):
-                continue  # sawaal / vague ko save hi mat karo
+                continue
             mtype = item.get("type", "episodic")
             if mtype not in ["core","episodic","preference"]:
                 mtype = "episodic"
@@ -281,23 +270,20 @@ async def search_memories(user_id: str, query: str, top_k: int = 5):
         except:
             sim = 0.0
         imp = float(r["importance"] or 0.5)
-        # recency
         try:
             created = r["created_at"]
             if created.tzinfo is None:
                 created = created.replace(tzinfo=timezone.utc)
             days = (now - created).total_seconds()/86400
-            recency = 1.0/(1.0+days/7.0)  # 7 din me decay
+            recency = 1.0/(1.0+days/7.0)
             if recency < 0.1:
                 recency = 0.1
         except:
             recency = 0.5
-
-        base = sim * (0.7 + 0.3*imp)  # multiply, add nahi
+        base = sim * (0.7 + 0.3*imp)
         final = 0.8*base + 0.2*recency
         if is_last and r["type"]=="episodic":
-            final = final * 1.4  # last time = episodic first
-
+            final = final * 1.4
         results.append({
             "id": str(r["id"]),
             "content": content,
@@ -314,10 +300,9 @@ async def search_memories(user_id: str, query: str, top_k: int = 5):
 
 # ============ ANSWER WITH GUARD ============
 def answer_with_memory(user_id, query, memories):
-    # guard - sync part, LLM call bahar hoga
     clean = [m for m in memories if not is_junk_memory(m.get("content",""))]
     if not clean:
-        return None  # caller LLM skip karke default dega
+        return None
     try:
         if float(clean[0].get("similarity", 0)) < 0.5:
             return None
@@ -329,10 +314,8 @@ async def build_answer(user_id, query, memories):
     clean = answer_with_memory(user_id, query, memories)
     if not clean:
         return "Is patient ka record mere paas nahi hai. Doctor confirm kare. [For Doctor Use Only]"
-
     prompt = f"""Sirf in memories se jawab do, naya dawai ka naam invent mat karo:
 {clean}
-
 Rules:
 1. Agar allergy match ho to pehli line WARN se start karo
 2. Koi alternative dawai suggest mat karo
@@ -340,14 +323,11 @@ Rules:
 4. Last me likho: Doctor confirm kare. [For Doctor Use Only]
 5. Hinglish as-is, translate mat karo
 Sawaal: {query}"""
-
     ans = await raw_generate(prompt, 250)
-    # safety footer pakka
     if "Doctor confirm kare" not in ans:
         ans = ans.strip() + " Doctor confirm kare. [For Doctor Use Only]"
-    # allergy hai to WARN pakka pehli line
     low = " ".join([m["content"].lower() for m in clean])
-    if ("penicillin" in low or "allergy" in low) and ("dawai" in query.lower() or "allergy" in query.lower() or "deni" in query.lower()):
+    if ("penicillin" in low or "allergy" in low) and ("dawai" in query.lower() or "allergy" in query.lower() or "deni" in query.lower() or "dene" in query.lower()):
         if not ans.strip().upper().startswith("WARN"):
             ans = "WARN: " + ans
     return ans
@@ -369,6 +349,10 @@ class ChatIn(BaseModel):
     message: str
 
 # ============ ROUTES ============
+@app.get("/")
+async def root():
+    return {"ok": True, "service": "Memory Layer V6 prod"}
+
 @app.get("/health")
 async def health():
     return {"status": "V6 prod running"}
@@ -421,7 +405,6 @@ async def chat(d: ChatIn, background: BackgroundTasks):
     mems = await search_memories(d.user_id, d.message, 5)
     ans = await build_answer(d.user_id, d.message, mems)
     background.add_task(extract_and_save, d.user_id, d.message)
-    # groq model name for debug
     try:
         m = await get_groq_model()
     except:
@@ -444,42 +427,43 @@ async def backfill():
 async def maintenance():
     pool = await get_pool()
     async with pool.acquire() as con:
-        # 30 din purana low-importance episodic bhulo
         del1 = await con.execute("UPDATE memories SET status='forgotten' WHERE type='episodic' AND importance<0.4 AND created_at < NOW() - INTERVAL '30 days' AND status='active'")
         return {"ok": True, "result": del1}
 
-# demo page - /demo?clinic=sharma_clinic
 @app.get("/demo", response_class=HTMLResponse)
 async def demo(clinic: str = Query("demo"), t: str = Query("")):
-    # chat.html hai to wahi do, nahi to inline
+    clinic_user = f"{clinic}_ramesh"
     if os.path.exists("chat.html"):
         try:
             with open("chat.html", "r", encoding="utf-8") as f:
                 html = f.read()
-                html = html.replace("demo_ramesh", f"{clinic}_ramesh")
+                for old in ["demo_ramesh", "sharma_clinic_ramesh"]:
+                    html = html.replace(old, clinic_user)
                 return HTMLResponse(html)
-        except:
-            pass
-    return HTMLResponse(f"""
+        except Exception as e:
+            print("demo read fail", e)
+
+    page = """
     <html><body>
-    <h3>Memory Layer Demo - {clinic}</h3>
-    <p>user_id: {clinic}_ramesh</p>
-    <input id=q placeholder="sawaal likho" style="width:300px"/>
+    <h3>Memory Layer Demo - __CLINIC__</h3>
+    <p>user_id: __USER__</p>
+    <input id="q" placeholder="sawaal likho" style="width:300px"/>
     <button onclick="ask()">Ask</button>
-    <pre id=a></pre>
+    <pre id="a"></pre>
     <script>
-    async function ask(){{
-      let q=document.getElementById('q').value;
-      let r=await fetch('/v1/chat',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{user_id:'{clinic}_ramesh',message:q}})}});
-      let j=await r.json();
-      document.getElementById('a').innerText=j.answer;
-    }}
+    async function ask() {
+      var q = document.getElementById('q').value;
+      var r = await fetch('/v1/chat', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({user_id:'__USER__', message:q})});
+      var j = await r.json();
+      document.getElementById('a').innerText = j.answer;
+    }
     </script>
     <p>For Doctor Use Only</p>
     </body></html>
-    """)
+    """
+    page = page.replace("__CLINIC__", clinic).replace("__USER__", clinic_user)
+    return HTMLResponse(page)
 
-# WhatsApp webhook
 @app.get("/webhook/whatsapp")
 async def wa_verify(hub_mode: str = Query("", alias="hub.mode"), hub_challenge: str = Query("", alias="hub.challenge"), hub_verify_token: str = Query("", alias="hub.verify_token")):
     if hub_verify_token == WHATSAPP_VERIFY_TOKEN:
@@ -491,7 +475,6 @@ async def wa_incoming(req: Request, background: BackgroundTasks):
     try:
         data = await req.json()
         print("WA incoming", str(data)[:500])
-        # Meta test format
         for entry in data.get("entry", []):
             for ch in entry.get("changes", []):
                 val = ch.get("value", {})
@@ -499,18 +482,16 @@ async def wa_incoming(req: Request, background: BackgroundTasks):
                     from_no = msg.get("from", "")
                     txt = msg.get("text", {}).get("body", "")
                     if txt:
-                        # demo mapping - number ko user_id banao
                         uid = f"wa_{from_no}"
                         mems = await search_memories(uid, txt, 5)
                         ans = await build_answer(uid, txt, mems)
                         background.add_task(extract_and_save, uid, txt)
-                        # send back (agar token hai)
                         if WHATSAPP_TOKEN and WHATSAPP_PHONE_ID:
                             try:
                                 async with httpx.AsyncClient(timeout=15) as client:
                                     await client.post(
-                                        f"https://graph.facebook.com/v19.0/{{WHATSAPP_PHONE_ID}}/messages",
-                                        headers={"Authorization": f"Bearer {{WHATSAPP_TOKEN}}"},
+                                        f"https://graph.facebook.com/v19.0/{WHATSAPP_PHONE_ID}/messages",
+                                        headers={"Authorization": f"Bearer {WHATSAPP_TOKEN}"},
                                         json={"messaging_product":"whatsapp","to":from_no,"text":{"body": ans[:900]}}
                                     )
                             except Exception as e:
