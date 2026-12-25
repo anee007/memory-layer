@@ -230,6 +230,8 @@ async def decide_conflict_and_save(user_id: str, content: str, mtype: str, imp: 
     return {"id": str(nid)}
 
 async def extract_and_save(user_id: str, text: str):
+    if is_junk_memory(text):
+        return {"skipped": "question, save nahi karna"}
     prompt = f"""Tum memory extractor ho. Niche user text se facts nikalo.
 STRICT DO NOT TRANSLATE, Hinglish as-is rakho.
 Sawaal ko save mat karo (jo ? se end ho usko ignore karo).
