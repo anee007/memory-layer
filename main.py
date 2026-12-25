@@ -29,14 +29,25 @@ _pool = None
 _mem_cols_cache = None
 
 def is_junk_memory(content: str):
-    if not content: return True
+    if not content:
+        return True
     c = content.lower().strip()
-    if c.endswith("?"): return True
-    bad = ["kaunsi","konsi","kaun si","kon si","which medicine","specific medicine","specific dawai","konsi davai","kaunsi dawai","should not be given a specific","kon si dawai"]
-    if any(b in c for b in bad): return True
+    if c.endswith("?"):
+        return True
+    if "?" in c:
+        return True
+    bad_phrases = ["kaunsi dawai","konsi davai","kon si dawai","which medicine","specific medicine","specific dawai","should not be given a specific"]
+    if any(b in c for b in bad_phrases):
+        return True
+    # sawaal wale words memory me kabhi nahi hone chahiye
+    interrogatives = ["kaunsi","konsi","kaun si","kon si","kisse","kise","kaun ","konsa","kaunsa"," kya ","kab ","kaha","kahan","kaise","kis ","kisko","kiski","kisne","which","what ","when","where","who ","whom","whose","how "]
+    if any(w in c for w in interrogatives):
+        return True
+    # dawai bola par naam hi nahi = junk
     if "nahi den" in c and not any(d in c for d in ["penicillin","amoxicillin","ampicillin","aspirin","diabetes","rct","dard","sugar","allergy"]):
         return True
-    if len(c.split()) < 3: return True
+    if len(c.split()) < 3:
+        return True
     return False
 
 async def get_pool():
