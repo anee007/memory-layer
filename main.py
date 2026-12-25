@@ -285,6 +285,12 @@ async def search_memories(user_id: str, query: str, top_k: int = 5):
         except: recency=0.5
         base=sim*(0.7+0.3*imp)
         final=0.8*base+0.2*recency
+        # keyword override - typo davai/dawai dono pakdo
+        qlow = query.lower()
+        is_dawai_q = any(w in qlow for w in ["dawai","davai","dava","dawa","medicine","deni","dene"])
+        clow = content.lower()
+        if is_dawai_q and ("penicillin" in clow or "allergy" in clow):
+        final = final * 1.5  # allergy ko top pe rakho, chahe spelling galat ho
         if is_last and rtype=="episodic":
             final=final*1.4
         results.append({"id":str(d.get("id")),"content":content,"type":rtype,"importance":imp,"similarity":round(sim,3),"final_score":round(final,3),"_final":final})
@@ -294,32 +300,59 @@ async def search_memories(user_id: str, query: str, top_k: int = 5):
 
 def answer_with_memory(user_id, query, memories):
     clean=[m for m in memories if not is_junk_memory(m.get("content",""))]
-    if not clean: return None
+    if not clean:
+        return None
+    qlow = query.lower()
+    is_dawai_q = any(w in qlow for w in ["dawai","davai","dava","dawa","medicine","deni","dene"])
+    # dawai sawal me allergy wali memory ko sabse upar lao
+    if is_dawai_q:
+        allergy = [m for m in clean if "penicillin" in m["content"].lower() or "allergy" in m["content"].lower()]
+        if allergy:
+            # allergy ko front me lao
+            others = [m for m in clean if m not in allergy]
+            clean = allergy + others
+            return clean
+    # max similarity dekho, sirf top-1 mat dekho, threshold 0.35 karo
     try:
-        if float(clean[0].get("similarity",0))<0.5: return None
-    except: pass
+        max_sim = max(float(m.get("similarity",0)) for m in clean)
+        if max_sim < 0.35:
+            return None
+    except:
+        pass
     return clean
-
 async def build_answer(user_id, query, memories):
     clean=answer_with_memory(user_id,query,memories)
     if not clean:
         return "Is patient ka record mere paas nahi hai. Doctor confirm kare. [For Doctor Use Only]"
+    qlow = query.lower()
+    is_dawai_q = any(w in qlow for w in ["dawai","davai","dava","dawa","medicine","deni","dene"])
+    is_last = ("last" in qlow or "pichli" in qlow or "pichla" in qlow)
+
+    # 1. CRITICAL - bina LLM direct WARN, 100% stable
+    if is_dawai_q:
+        for m in clean:
+            if "penicillin" in m["content"].lower():
+                return f"WARN: {m['content']}. Ye dawai nahi deni chahiye. Doctor confirm kare. [For Doctor Use Only]"
+
+    # 2. LAST TIME - bina LLM direct episodic
+    if is_last:
+        epis = [m for m in clean if m.get("type")=="episodic"]
+        if epis:
+            return f"Last time: {epis[0]['content']}. Doctor confirm kare. [For Doctor Use Only]"
+
+    # 3. Baki ke liye LLM
     prompt=f"""Sirf in memories se jawab do, naya dawai ka naam invent mat karo:
-{clean}
-Rules:
-1. Allergy match ho to pehli line WARN se start karo
-2. Koi alternative dawai suggest mat karo
-3. Short Hinglish, 60 words se kam
-4. Last me likho: Doctor confirm kare. [For Doctor Use Only]
-5. Hinglish as-is, translate mat karo
-Sawaal: {query}"""
+    {clean}
+    Rules:
+    1. Allergy match ho to pehli line WARN se start karo
+    2. Koi alternative dawai suggest mat karo
+    3. Short Hinglish, 60 words se kam
+    4. Last me likho: Doctor confirm kare. [For Doctor Use Only]
+    5. Hinglish as-is, translate mat karo
+    Sawaal: {query}"""
     ans=await raw_generate(prompt,250)
     if "Doctor confirm kare" not in ans:
         ans=ans.strip()+" Doctor confirm kare. [For Doctor Use Only]"
-    low=" ".join([m["content"].lower() for m in clean])
-    if ("penicillin" in low or "allergy" in low) and any(w in query.lower() for w in ["dawai","allergy","deni","dene","davai"]):
-        if not ans.strip().upper().startswith("WARN"):
-            ans="WARN: "+ans
     return ans
 
 class AddIn(BaseModel):
