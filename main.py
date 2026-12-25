@@ -373,4 +373,210 @@ def answer_with_memory(user_id, query, memories):
         return None
     qlow = query.lower()
     is_dawai_q = any(w in qlow for w in ["dawai","davai","dava","dawa","medicine","deni","dene"])
-    if 
+    if is_dawai_q:
+        allergy = [m for m in clean if "penicillin" in m["content"].lower() or "allergy" in m["content"].lower()]
+        if allergy:
+            others = [m for m in clean if m not in allergy]
+            clean = allergy + others
+            return clean
+    is_appt_q = any(w in qlow for w in ["appointment","kal ","kab aana","next visit","followup"])
+    if is_appt_q:
+        appts = [m for m in clean if "appointment" in m["content"].lower()]
+        if appts:
+            others = [m for m in clean if m not in appts]
+            return appts + others
+    try:
+        max_sim = max(float(m.get("similarity",0)) for m in clean)
+        if max_sim < 0.35:
+            return None
+    except:
+        pass
+    return clean
+
+async def build_answer(user_id, query, memories):
+    clean=answer_with_memory(user_id,query,memories)
+    if not clean:
+        return "Is patient ka record mere paas nahi hai. Doctor confirm kare. [For Doctor Use Only]"
+    qlow = query.lower()
+    is_dawai_q = any(w in qlow for w in ["dawai","davai","dava","dawa","medicine","deni","dene"])
+    is_last = ("last" in qlow or "pichli" in qlow or "pichla" in qlow)
+    is_appt_q = any(w in qlow for w in ["appointment","kal ","kab aana","next visit","followup","kal aana"])
+    if is_dawai_q:
+        for m in clean:
+            if "penicillin" in m["content"].lower():
+                return f"WARN: {m['content']}. Ye dawai nahi deni chahiye. Doctor confirm kare. [For Doctor Use Only]"
+    if is_appt_q:
+        for m in clean:
+            if "appointment" in m["content"].lower():
+                return f"{m['content']}. Doctor confirm kare. [For Doctor Use Only]"
+        epis = [m for m in clean if m.get("type")=="episodic"]
+        if epis:
+            return f"Appointment: {epis[0]['content']}. Doctor confirm kare. [For Doctor Use Only]"
+    if is_last:
+        epis = [m for m in clean if m.get("type")=="episodic"]
+        if epis:
+            return f"Last time: {epis[0]['content']}. Doctor confirm kare. [For Doctor Use Only]"
+    prompt=f"""Sirf in memories se jawab do, naya dawai ka naam invent mat karo:
+{clean}
+Rules:
+1. Allergy match ho to pehli line WARN se start karo
+2. Koi alternative dawai suggest mat karo
+3. Short Hinglish, 60 words se kam
+4. Last me likho: Doctor confirm kare. [For Doctor Use Only]
+5. Hinglish as-is, translate mat karo
+Sawaal: {query}"""
+    ans=await raw_generate(prompt,250)
+    if "Doctor confirm kare" not in ans:
+        ans=ans.strip()+" Doctor confirm kare. [For Doctor Use Only]"
+    return ans
+
+class AddIn(BaseModel):
+    user_id: str
+    content: str
+    type: str = "episodic"
+    importance: float = 0.7
+class SearchIn(BaseModel):
+    user_id: str
+    query: str
+    top_k: int = 3
+class ChatIn(BaseModel):
+    user_id: str
+    message: str
+
+@app.get("/")
+async def root():
+    return {"ok":True,"service":"Memory Layer V6 prod"}
+@app.get("/health")
+async def health():
+    return {"status":"V6 prod running"}
+@app.get("/debug/env")
+async def debug_env():
+    return {"has_DATABASE_URL":bool(DATABASE_URL),"has_GEMINI":bool(GEMINI_API_KEY),"has_GROQ":bool(GROQ_API_KEY),"db_start":(DATABASE_URL[:30] if DATABASE_URL else "empty")}
+@app.get("/debug/db")
+async def debug_db():
+    try:
+        pool=await get_pool()
+        async with pool.acquire() as con:
+            c=await con.fetchval("SELECT COUNT(*) FROM memories")
+            return {"ok":True,"count":int(c)}
+    except Exception as e:
+        return {"ok":False,"err":str(e)}
+@app.get("/debug/schema")
+async def debug_schema():
+    try:
+        cols=await get_mem_cols()
+        return {"columns": sorted(list(cols)), "type_col": get_type_col_from(cols)}
+    except Exception as e:
+        return {"error":str(e)}
+@app.get("/debug/emb")
+async def debug_emb():
+    v=await get_embedding("test hello")
+    return {"ok":True,"len":len(v)}
+@app.get("/debug/llm")
+async def debug_llm():
+    m=await get_groq_model()
+    a=await raw_generate("1 line me hello bolo",50)
+    return {"ok":True,"model":m,"answer":a}
+
+@app.post("/v1/memory/add")
+async def memory_add(d: AddIn):
+    if is_junk_memory(d.content):
+        return {"skipped":"junk, sawaal save nahi hota"}
+    emb=await get_embedding(d.content)
+    return await decide_conflict_and_save(d.user_id,d.content.strip(),d.type,d.importance,emb)
+
+@app.post("/v1/memory/search")
+async def memory_search(d: SearchIn):
+    try:
+        res=await search_memories(d.user_id,d.query,d.top_k)
+        return {"query":d.query,"results":res}
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        print("search fail:",str(e))
+        return {"query":d.query,"results":[],"error":str(e)}
+
+@app.post("/v1/chat")
+async def chat(d: ChatIn, background: BackgroundTasks):
+    try:
+        mems=await search_memories(d.user_id,d.message,5)
+        ans=await build_answer(d.user_id,d.message,mems)
+        background.add_task(extract_and_save,d.user_id,d.message)
+        try:
+            m=await get_groq_model()
+        except:
+            m="unknown"
+        return {"answer":ans,"model":m,"memories_used":len(mems)}
+    except Exception as e:
+        print("chat fail:",str(e))
+        return {"answer":"Server me dikkat hai. Doctor confirm kare. [For Doctor Use Only]","model":"error","memories_used":0}
+
+@app.post("/v1/maintenance/backfill")
+async def backfill():
+    pool=await get_pool()
+    async with pool.acquire() as con:
+        rows=await con.fetch("SELECT id,content FROM memories WHERE embedding IS NULL LIMIT 20")
+        fixed=0
+        for r in rows:
+            emb=await get_embedding(r["content"])
+            await con.execute("UPDATE memories SET embedding=$1::vector WHERE id=$2","["+",".join(map(str,emb))+"]",r["id"])
+            fixed+=1
+        return {"fixed":fixed}
+
+@app.post("/v1/maintenance/run")
+async def maintenance():
+    try:
+        pool=await get_pool()
+        cols=await get_mem_cols()
+        type_col = get_type_col_from(cols) or "type"
+        if "status" not in cols:
+            return {"ok":False,"error":"status column nahi hai"}
+        async with pool.acquire() as con:
+            d=await con.execute(f'UPDATE memories SET status=\'forgotten\' WHERE "{type_col}"=\'episodic\' AND importance<0.4 AND created_at < NOW() - INTERVAL \'30 days\' AND status=\'active\'')
+            return {"ok":True,"result":d}
+    except Exception as e:
+        return {"ok":False,"error":str(e)}
+
+@app.get("/demo", response_class=HTMLResponse)
+async def demo(clinic: str = Query("demo"), t: str = Query("")):
+    if os.path.exists("chat.html"):
+        try:
+            with open("chat.html","r",encoding="utf-8") as f:
+                return HTMLResponse(f.read())
+        except Exception as e:
+            print("demo read fail",e)
+    return HTMLResponse("<h3>chat.html missing hai</h3><p>For Doctor Use Only</p>")
+
+@app.get("/webhook/whatsapp")
+async def wa_verify(hub_mode: str = Query("", alias="hub.mode"), hub_challenge: str = Query("", alias="hub.challenge"), hub_verify_token: str = Query("", alias="hub.verify_token")):
+    if hub_verify_token==WHATSAPP_VERIFY_TOKEN:
+        return PlainTextResponse(hub_challenge)
+    return PlainTextResponse("fail",status_code=403)
+
+@app.post("/webhook/whatsapp")
+async def wa_incoming(req: Request, background: BackgroundTasks):
+    try:
+        data=await req.json()
+        for entry in data.get("entry",[]):
+            for ch in entry.get("changes",[]):
+                val=ch.get("value",{})
+                for msg in val.get("messages",[]):
+                    from_no=msg.get("from","")
+                    txt=msg.get("text",{}).get("body","")
+                    if txt:
+                        uid=f"wa_{from_no}"
+                        mems=await search_memories(uid,txt,5)
+                        ans=await build_answer(uid,txt,mems)
+                        background.add_task(extract_and_save,uid,txt)
+                        if WHATSAPP_TOKEN and WHATSAPP_PHONE_ID:
+                            try:
+                                async with httpx.AsyncClient(timeout=15) as client:
+                                    await client.post(f"https://graph.facebook.com/v19.0/{WHATSAPP_PHONE_ID}/messages",
+                                        headers={"Authorization": f"Bearer {WHATSAPP_TOKEN}"},
+                                        json={"messaging_product":"whatsapp","to":from_no,"text":{"body":ans[:900]}})
+                            except Exception as e:
+                                print("WA send fail",e)
+        return {"ok":True}
+    except Exception as e:
+        print("WA err",e)
+        return {"ok":True}
