@@ -9,7 +9,6 @@ import urllib.parse
 import ssl as sslmod
 from datetime import datetime, timezone
 from typing import List
-
 from fastapi import FastAPI, Request, BackgroundTasks, Query
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,7 +16,6 @@ from pydantic import BaseModel
 from dotenv import load_dotenv
 
 load_dotenv()
-
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip().strip('"').strip("'")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
@@ -27,65 +25,54 @@ WHATSAPP_PHONE_ID = os.getenv("WHATSAPP_PHONE_NUMBER_ID", "")
 
 app = FastAPI(title="Memory Layer V6 prod")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
-
 _pool = None
+_mem_cols_cache = None
 
-# ===== 1. JUNK FILTER V2 =====
 def is_junk_memory(content: str):
-    if not content:
-        return True
+    if not content: return True
     c = content.lower().strip()
-    if c.endswith("?"):
-        return True
+    if c.endswith("?"): return True
     bad = ["kaunsi","konsi","kaun si","kon si","which medicine","specific medicine","specific dawai","konsi davai","kaunsi dawai","should not be given a specific","kon si dawai"]
-    if any(b in c for b in bad):
-        return True
+    if any(b in c for b in bad): return True
     if "nahi den" in c and not any(d in c for d in ["penicillin","amoxicillin","ampicillin","aspirin","diabetes","rct","dard","sugar","allergy"]):
         return True
-    if len(c.split()) < 3:
-        return True
+    if len(c.split()) < 3: return True
     return False
 
-# ===== DB POOL + SSLMODE FIX =====
 async def get_pool():
     global _pool
-    if _pool is not None:
-        return _pool
+    if _pool is not None: return _pool
     dsn = (DATABASE_URL or "").strip().strip('"').strip("'")
     base = dsn.split("?")[0]
     ssl_ctx = None
     try:
-        if "?" in dsn:
-            qs = dsn.split("?", 1)[1]
-            q = urllib.parse.parse_qs(qs)
-            mode = (q.get("sslmode", [None])[0] or "").lower().strip()
-            if mode in ("require","prefer","allow","verify-ca","verify-full"):
-                ctx = sslmod.create_default_context()
-                ctx.check_hostname = False
-                ctx.verify_mode = sslmod.CERT_NONE
-                ssl_ctx = ctx
-            elif mode == "disable":
-                ssl_ctx = False
-            else:
-                if "supabase" in dsn or "pooler" in dsn:
-                    ctx = sslmod.create_default_context()
-                    ctx.check_hostname = False
-                    ctx.verify_mode = sslmod.CERT_NONE
-                    ssl_ctx = ctx
-        else:
-            if "supabase" in dsn or "pooler" in dsn:
-                ctx = sslmod.create_default_context()
-                ctx.check_hostname = False
-                ctx.verify_mode = sslmod.CERT_NONE
-                ssl_ctx = ctx
+        if "supabase" in dsn or "pooler" in dsn:
+            ctx = sslmod.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = sslmod.CERT_NONE
+            ssl_ctx = ctx
     except Exception as e:
         print("dsn parse fail", e)
-        base = dsn.split("?")[0]
     _pool = await asyncpg.create_pool(base, min_size=1, max_size=5, statement_cache_size=0, ssl=ssl_ctx)
     return _pool
 
+async def get_mem_cols():
+    global _mem_cols_cache
+    if _mem_cols_cache: return _mem_cols_cache
+    pool = await get_pool()
+    async with pool.acquire() as con:
+        rows = await con.fetch("SELECT column_name FROM information_schema.columns WHERE table_name='memories'")
+        _mem_cols_cache = set([r['column_name'] for r in rows])
+        return _mem_cols_cache
+
+def get_type_col_from(cols):
+    for cand in ["type","memory_type","category","kind"]:
+        if cand in cols: return cand
+    return None
+
 @app.on_event("startup")
 async def startup():
+    global _mem_cols_cache
     try:
         pool = await get_pool()
         async with pool.acquire() as con:
@@ -101,10 +88,21 @@ async def startup():
               created_at TIMESTAMPTZ DEFAULT NOW(),
               status TEXT DEFAULT 'active'
             );""")
+            # missing columns khud banao - yahi type error fix hai
+            await con.execute('ALTER TABLE memories ADD COLUMN IF NOT EXISTS "type" TEXT DEFAULT \'episodic\';')
+            await con.execute('ALTER TABLE memories ADD COLUMN IF NOT EXISTS importance FLOAT DEFAULT 0.5;')
+            await con.execute('ALTER TABLE memories ADD COLUMN IF NOT EXISTS status TEXT DEFAULT \'active\';')
+            await con.execute('ALTER TABLE memories ADD COLUMN IF NOT EXISTS user_id TEXT;')
+            await con.execute('ALTER TABLE memories ADD COLUMN IF NOT EXISTS content TEXT;')
+            # purana memory_type -> type me copy karo
             try:
-                await con.execute("ALTER TABLE memories ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'active';")
-            except:
-                pass
+                rows = await con.fetch("SELECT column_name FROM information_schema.columns WHERE table_name='memories'")
+                cn = [r['column_name'] for r in rows]
+                if 'memory_type' in cn:
+                    await con.execute('UPDATE memories SET "type" = memory_type WHERE ("type" IS NULL OR "type"=\'episodic\') AND memory_type IS NOT NULL;')
+            except Exception as e:
+                print("migrate fail", e)
+        _mem_cols_cache = None
     except Exception as e:
         print("DB startup fail:", e)
 
@@ -113,8 +111,7 @@ def parse_emb(x):
     if isinstance(x, list): return x
     if isinstance(x, str):
         s = x.strip().strip("[]")
-        try:
-            return [float(v) for v in s.split(",") if v.strip()!=""]
+        try: return [float(v) for v in s.split(",") if v.strip()!=""]
         except: return None
     try: return list(x)
     except: return None
@@ -128,7 +125,6 @@ def cosine(a,b):
         return dot/(na*nb)
     except: return 0.0
 
-# ===== EMBEDDING =====
 async def get_embedding(text: str):
     text = text.strip()
     if not text: return [0.0]*768
@@ -141,14 +137,12 @@ async def get_embedding(text: str):
                 if r.status_code==200:
                     vals = r.json().get("embedding",{}).get("values",[])
                     if len(vals)==768: return vals
-        except Exception as e:
-            print("emb fail:", e)
+        except Exception as e: print("emb fail:", e)
     h = hashlib.sha256(text.encode()).digest()
     vec = [((h[i % 32]/255.0)-0.5) for i in range(768)]
     n = math.sqrt(sum(x*x for x in vec)) or 1
     return [x/n for x in vec]
 
-# ===== LLM =====
 _groq_model = None
 async def get_groq_model():
     global _groq_model
@@ -165,14 +159,12 @@ async def get_groq_model():
                 if ids:
                     _groq_model = ids[0]
                     return _groq_model
-    except Exception as e:
-        print("groq list fail:", e)
+    except Exception as e: print("groq list fail:", e)
     _groq_model = "openai/gpt-oss-20b"
     return _groq_model
 
 async def raw_generate(prompt: str, max_tokens=300):
-    if not GROQ_API_KEY:
-        return "LLM key nahi hai. Doctor confirm kare."
+    if not GROQ_API_KEY: return "LLM key nahi hai. Doctor confirm kare."
     try:
         model = await get_groq_model()
         async with httpx.AsyncClient(timeout=30) as client:
@@ -188,25 +180,42 @@ async def raw_generate(prompt: str, max_tokens=300):
         print("llm fail:", e)
         return "Is patient ka record mere paas nahi hai. Doctor confirm kare. [For Doctor Use Only]"
 
-# ===== SAVE =====
 async def decide_conflict_and_save(user_id: str, content: str, mtype: str, imp: float, emb: List[float]):
     pool = await get_pool()
-    async with pool.acquire() as con:
-        rows = await con.fetch("SELECT id, content, embedding::text as emb FROM memories WHERE user_id=$1 AND status='active' AND embedding IS NOT NULL LIMIT 50", user_id)
-        for row in rows:
-            old_emb = parse_emb(row["emb"])
-            if not old_emb: continue
-            sim = cosine(emb, old_emb)
-            if sim > 0.92:
-                return {"skipped":"DUPLICATE"}
-            low_old = (row["content"] or "").lower()
-            low_new = content.lower()
-            if ("delhi" in low_old and "bangalore" in low_new) or ("delhi" in low_old and "bengaluru" in low_new):
-                await con.execute("UPDATE memories SET status='superseded' WHERE id=$1", row["id"])
+    cols = await get_mem_cols()
+    type_col = get_type_col_from(cols)
+    # dedup check - type column use nahi karta, isliye safe
+    try:
+        async with pool.acquire() as con:
+            rows = await con.fetch("SELECT id, content, embedding::text as emb FROM memories WHERE user_id=$1 AND embedding IS NOT NULL LIMIT 50", user_id)
+            for row in rows:
+                old_emb = parse_emb(row["emb"])
+                if not old_emb: continue
+                if cosine(emb, old_emb) > 0.92:
+                    return {"skipped":"DUPLICATE"}
+    except Exception as e:
+        print("dedup fail", e)
     nid = uuid.uuid4()
+    emb_str = "["+",".join(map(str,emb))+"]"
+    # dynamic INSERT - jo column DB me hai wahi use karo
+    data = {}
+    data["id"] = nid
+    data["user_id"] = user_id
+    data["content"] = content
+    data["embedding"] = emb_str
+    if type_col: data[type_col] = mtype
+    if "importance" in cols: data["importance"] = imp
+    if "status" in cols: data["status"] = "active"
+    col_names = list(data.keys())
+    vals = [data[c] for c in col_names]
+    quoted = [f'"{c}"' for c in col_names]
+    ph = []
+    for i,c in enumerate(col_names, start=1):
+        if c=="embedding": ph.append(f"${i}::vector")
+        else: ph.append(f"${i}")
+    q = f'INSERT INTO memories ({",".join(quoted)}) VALUES ({",".join(ph)})'
     async with pool.acquire() as con:
-        await con.execute("INSERT INTO memories (id,user_id,content,type,importance,embedding,status) VALUES ($1,$2,$3,$4,$5,$6::vector,$7)",
-            nid, user_id, content, mtype, imp, "["+",".join(map(str,emb))+"]", "active")
+        await con.execute(q, *vals)
     return {"id": str(nid)}
 
 async def extract_and_save(user_id: str, text: str):
@@ -233,40 +242,52 @@ Text: {text}"""
             emb=await get_embedding(content)
             await decide_conflict_and_save(user_id,content,mtype,imp,emb)
             saved+=1
-        except Exception as e:
-            print("save fail",e)
+        except Exception as e: print("save fail",e)
     return {"saved":saved}
 
-# ===== SEARCH =====
 async def search_memories(user_id: str, query: str, top_k: int = 5):
     qemb = await get_embedding(query)
     pool = await get_pool()
+    cols = await get_mem_cols()
+    type_col = get_type_col_from(cols)
+    has_status = "status" in cols
+    # SELECT * se type error kabhi nahi ayega
     async with pool.acquire() as con:
-        rows = await con.fetch("SELECT id,content,type,importance,embedding::text as emb,created_at FROM memories WHERE user_id=$1 AND embedding IS NOT NULL AND status='active' LIMIT 100", user_id)
+        rows_raw = await con.fetch("SELECT *, embedding::text as emb_text FROM memories WHERE user_id=$1 LIMIT 100", user_id)
     q = query.lower()
     is_last = ("last" in q or "pichli" in q or "pichla" in q or "pichhle" in q)
     results=[]
     now=datetime.now(timezone.utc)
-    for r in rows:
-        content=r["content"]
-        if is_junk_memory(content): continue
-        emb=parse_emb(r["emb"])
+    for rr in rows_raw:
+        d = dict(rr)
+        content = d.get("content") or ""
+        if not content or is_junk_memory(content): continue
+        if has_status and d.get("status") not in (None,"active"):
+            # superseded / forgotten ko skip karo
+            if d.get("status") != "active": continue
+        emb_str = d.get("emb_text") or d.get("embedding")
+        emb = parse_emb(emb_str)
         if not emb: continue
         try: sim=float(cosine(qemb,emb))
         except: sim=0.0
-        imp=float(r["importance"] or 0.5)
+        try: imp=float(d.get("importance") or 0.5)
+        except: imp=0.5
+        # type nikalo - type / memory_type dono se
+        rtype = d.get("type") or d.get("memory_type") or d.get("category") or "episodic"
         try:
-            created=r["created_at"]
-            if created.tzinfo is None: created=created.replace(tzinfo=timezone.utc)
-            days=(now-created).total_seconds()/86400
-            recency=1.0/(1.0+days/7.0)
-            if recency<0.1: recency=0.1
+            created=d.get("created_at")
+            if created is None: recency=0.5
+            else:
+                if created.tzinfo is None: created=created.replace(tzinfo=timezone.utc)
+                days=(now-created).total_seconds()/86400
+                recency=1.0/(1.0+days/7.0)
+                if recency<0.1: recency=0.1
         except: recency=0.5
         base=sim*(0.7+0.3*imp)
         final=0.8*base+0.2*recency
-        if is_last and r["type"]=="episodic":
+        if is_last and rtype=="episodic":
             final=final*1.4
-        results.append({"id":str(r["id"]),"content":content,"type":r["type"],"importance":imp,"similarity":round(sim,3),"final_score":round(final,3),"_final":final})
+        results.append({"id":str(d.get("id")),"content":content,"type":rtype,"importance":imp,"similarity":round(sim,3),"final_score":round(final,3),"_final":final})
     results.sort(key=lambda x: x["_final"], reverse=True)
     for x in results: x.pop("_final",None)
     return results[:top_k]
@@ -329,6 +350,12 @@ async def debug_db():
             c=await con.fetchval("SELECT COUNT(*) FROM memories")
             return {"ok":True,"count":int(c)}
     except Exception as e: return {"ok":False,"err":str(e)}
+@app.get("/debug/schema")
+async def debug_schema():
+    try:
+        cols=await get_mem_cols()
+        return {"columns": sorted(list(cols)), "type_col": get_type_col_from(cols)}
+    except Exception as e: return {"error":str(e)}
 @app.get("/debug/emb")
 async def debug_emb():
     v=await get_embedding("test hello")
@@ -351,6 +378,8 @@ async def memory_search(d: SearchIn):
         res=await search_memories(d.user_id,d.query,d.top_k)
         return {"query":d.query,"results":res}
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         print("search fail:",str(e))
         return {"query":d.query,"results":[],"error":str(e)}
 
@@ -381,10 +410,16 @@ async def backfill():
 
 @app.post("/v1/maintenance/run")
 async def maintenance():
-    pool=await get_pool()
-    async with pool.acquire() as con:
-        d=await con.execute("UPDATE memories SET status='forgotten' WHERE type='episodic' AND importance<0.4 AND created_at < NOW() - INTERVAL '30 days' AND status='active'")
-        return {"ok":True,"result":d}
+    try:
+        pool=await get_pool()
+        cols=await get_mem_cols()
+        if "status" not in cols:
+            return {"ok":False,"error":"status column nahi hai"}
+        async with pool.acquire() as con:
+            d=await con.execute("UPDATE memories SET status='forgotten' WHERE type='episodic' AND importance<0.4 AND created_at < NOW() - INTERVAL '30 days' AND status='active'")
+            return {"ok":True,"result":d}
+    except Exception as e:
+        return {"ok":False,"error":str(e)}
 
 @app.get("/demo", response_class=HTMLResponse)
 async def demo(clinic: str = Query("demo"), t: str = Query("")):
