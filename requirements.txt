@@ -1,7 +1,6 @@
 fastapi
-uvicorn[standard]
-psycopg2-binary
+uvicorn
+httpx
+asyncpg
 python-dotenv
-google-genai
-groq
-requests
+pydantic
