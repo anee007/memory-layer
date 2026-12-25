@@ -6,6 +6,9 @@
 <input id="q" placeholder="ramesh ko konsi davai nhi deni?" style="width:80%;padding:8px"/>
 <button onclick="ask()" style="padding:8px">Ask</button>
 <pre id="a" style="background:#f5f5f5;padding:12px;white-space:pre-wrap"></pre>
+<hr>
+<button onclick="loadAppts()" style="padding:8px">Kal kaun ayega?</button>
+<pre id="ap" style="background:#eef;padding:12px;white-space:pre-wrap"></pre>
 <p>For Doctor Use Only - koi alternative dawai suggest nahi hogi</p>
 <script>
 const p=new URLSearchParams(location.search);
@@ -21,5 +24,12 @@ async function ask(){
     const j=await r.json();
     document.getElementById('a').innerText=j.answer||JSON.stringify(j);
   }catch(e){document.getElementById('a').innerText='Error: Server hang: '+e;}
+}
+async function loadAppts(){
+  document.getElementById('ap').innerText='load...';
+  const r=await fetch('/v1/appointments/list?clinic='+clinic);
+  const j=await r.json();
+  if(!j.appointments || j.appointments.length==0){document.getElementById('ap').innerText='Koi appointment nahi hai';return;}
+  document.getElementById('ap').innerText=j.appointments.map(x=>x.patient+' : '+x.appointment).join('\n');
 }
 </script></body></html>
