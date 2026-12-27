@@ -2,6 +2,7 @@ import os
 import uuid
 import json
 import re
+import secrets
 import httpx
 import asyncpg
 import hashlib
@@ -9,9 +10,9 @@ import math
 import urllib.parse
 import ssl as sslmod
 from datetime import datetime, timezone
-from typing import List
+from typing import List, Optional
 from fastapi import FastAPI, Request, BackgroundTasks, Query
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from dotenv import load_dotenv
@@ -85,6 +86,84 @@ def get_type_col_from(cols):
         if cand in cols: return cand
     return None
 
+# ===== AUTH HELPERS =====
+async def find_matched_clinic(user_id: str):
+    try:
+        pool = await get_pool()
+        async with pool.acquire() as con:
+            rows = await con.fetch("SELECT clinic FROM clinic_keys WHERE active=true")
+            clinics = [r["clinic"] for r in rows]
+    except:
+        clinics = []
+    matched = None
+    for c in sorted(clinics, key=len, reverse=True):
+        if user_id == c or user_id.startswith(c+"_"):
+            matched = c
+            break
+    if matched:
+        return matched
+    if user_id.endswith("_ramesh"):
+        return user_id[:-7]
+    if "_" in user_id and not user_id.startswith("wa_"):
+        parts = user_id.split("_")
+        if len(parts) >= 3:
+            return "_".join(parts[:-1])
+        elif len(parts)==2:
+            return parts[0]
+    return None
+
+async def check_clinic_auth(user_id: str, provided_key: Optional[str]):
+    if user_id.startswith("wa_"):
+        return True, "wa"
+    if user_id.startswith("demo_"):
+        return True, "demo"
+    matched = await find_matched_clinic(user_id)
+    if not matched:
+        return True, None
+    if matched in ("demo","test"):
+        return True, matched
+    try:
+        pool = await get_pool()
+        async with pool.acquire() as con:
+            row = await con.fetchrow("SELECT api_key, active FROM clinic_keys WHERE clinic=$1", matched)
+    except Exception as e:
+        print("auth lookup fail", e)
+        return True, matched
+    if not row or not row["active"]:
+        return True, matched
+    expected = row["api_key"]
+    if not provided_key:
+        return False, matched
+    if provided_key.strip() == expected.strip():
+        return True, matched
+    return False, matched
+
+async def check_clinic_auth_direct(clinic: str, provided_key: Optional[str]):
+    if clinic in ("demo","test","wa"):
+        return True
+    try:
+        pool = await get_pool()
+        async with pool.acquire() as con:
+            row = await con.fetchrow("SELECT api_key, active FROM clinic_keys WHERE clinic=$1", clinic)
+    except:
+        return True
+    if not row or not row["active"]:
+        return True
+    if not provided_key:
+        return False
+    return provided_key.strip() == row["api_key"].strip()
+
+def get_provided_key(body_key: Optional[str], request: Request):
+    if body_key:
+        return body_key
+    h = request.headers.get("x-api-key")
+    if h:
+        return h
+    q = request.query_params.get("key")
+    if q:
+        return q
+    return None
+
 @app.on_event("startup")
 async def startup():
     global _mem_cols_cache
@@ -106,6 +185,13 @@ async def startup():
             await con.execute('ALTER TABLE memories ADD COLUMN IF NOT EXISTS "type" TEXT DEFAULT \'episodic\';')
             await con.execute('ALTER TABLE memories ADD COLUMN IF NOT EXISTS importance FLOAT DEFAULT 0.5;')
             await con.execute('ALTER TABLE memories ADD COLUMN IF NOT EXISTS status TEXT DEFAULT \'active\';')
+            await con.execute("""
+            CREATE TABLE IF NOT EXISTS clinic_keys (
+              clinic TEXT PRIMARY KEY,
+              api_key TEXT NOT NULL,
+              active BOOLEAN DEFAULT true,
+              created_at TIMESTAMPTZ DEFAULT NOW()
+            );""")
             try:
                 rows = await con.fetch("SELECT column_name FROM information_schema.columns WHERE table_name='memories'")
                 cn = [r['column_name'] for r in rows]
@@ -387,13 +473,18 @@ class AddIn(BaseModel):
     content: str
     type: str = "episodic"
     importance: float = 0.7
+    api_key: Optional[str] = None
 class SearchIn(BaseModel):
     user_id: str
     query: str
     top_k: int = 3
+    api_key: Optional[str] = None
 class ChatIn(BaseModel):
     user_id: str
     message: str
+    api_key: Optional[str] = None
+class RegisterIn(BaseModel):
+    clinic: str
 
 @app.get("/")
 async def root(): return {"ok":True,"service":"Memory Layer V6 prod"}
@@ -426,15 +517,48 @@ async def debug_llm():
     a=await raw_generate("1 line me hello bolo",50)
     return {"ok":True,"model":m,"answer":a}
 
+@app.post("/v1/clinic/register")
+async def clinic_register(d: RegisterIn):
+    clinic = (d.clinic or "").strip()
+    if not clinic:
+        return {"ok":False,"error":"clinic required"}
+    if not re.match(r"^[A-Za-z0-9_-]+$", clinic):
+        return {"ok":False,"error":"clinic me sirf a-z 0-9 _ - allowed"}
+    if clinic.startswith("wa_"):
+        return {"ok":False,"error":"wa_ reserved hai"}
+    pool = await get_pool()
+    async with pool.acquire() as con:
+        row = await con.fetchrow("SELECT api_key FROM clinic_keys WHERE clinic=$1", clinic)
+        if row:
+            return {"clinic":clinic,"api_key":row["api_key"],"demo_link":f"/demo?clinic={clinic}&key={row['api_key']}"}
+        new_key = secrets.token_urlsafe(24)
+        await con.execute("INSERT INTO clinic_keys (clinic, api_key, active) VALUES ($1,$2,true) ON CONFLICT (clinic) DO NOTHING", clinic, new_key)
+        row2 = await con.fetchrow("SELECT api_key FROM clinic_keys WHERE clinic=$1", clinic)
+        final_key = row2["api_key"] if row2 else new_key
+        return {"clinic":clinic,"api_key":final_key,"demo_link":f"/demo?clinic={clinic}&key={final_key}"}
+
+@app.get("/v1/clinic/check")
+async def clinic_check(clinic: str = Query("demo"), key: str = Query("", alias="key")):
+    ok = await check_clinic_auth_direct(clinic, key)
+    return {"clinic":clinic,"ok":ok}
+
 @app.post("/v1/memory/add")
-async def memory_add(d: AddIn):
+async def memory_add(d: AddIn, request: Request):
+    pk = get_provided_key(d.api_key, request)
+    ok,_ = await check_clinic_auth(d.user_id, pk)
+    if not ok:
+        return JSONResponse(status_code=401, content={"error":"Invalid clinic key"})
     if is_junk_memory(d.content): return {"skipped":"junk, sawaal save nahi hota"}
     emb=await get_embedding(d.content)
     return await decide_conflict_and_save(d.user_id,d.content.strip(),d.type,d.importance,emb)
 
 @app.post("/v1/memory/search")
-async def memory_search(d: SearchIn):
+async def memory_search(d: SearchIn, request: Request):
     try:
+        pk = get_provided_key(d.api_key, request)
+        ok,_ = await check_clinic_auth(d.user_id, pk)
+        if not ok:
+            return JSONResponse(status_code=401, content={"query":d.query,"results":[],"error":"Invalid clinic key"})
         res=await search_memories(d.user_id,d.query,d.top_k)
         return {"query":d.query,"results":res}
     except Exception as e:
@@ -443,8 +567,12 @@ async def memory_search(d: SearchIn):
         return {"query":d.query,"results":[],"error":str(e)}
 
 @app.post("/v1/chat")
-async def chat(d: ChatIn, background: BackgroundTasks):
+async def chat(d: ChatIn, background: BackgroundTasks, request: Request):
     try:
+        pk = get_provided_key(d.api_key, request)
+        ok,cm = await check_clinic_auth(d.user_id, pk)
+        if not ok:
+            return {"answer":f"Invalid clinic key for {cm}. Doctor confirm kare. [For Doctor Use Only]","model":"auth","memories_used":0}
         mems=await search_memories(d.user_id,d.message,5)
         ans=await build_answer(d.user_id,d.message,mems)
         background.add_task(extract_and_save,d.user_id,d.message)
@@ -456,8 +584,11 @@ async def chat(d: ChatIn, background: BackgroundTasks):
         return {"answer":"Server me dikkat hai. Doctor confirm kare. [For Doctor Use Only]","model":"error","memories_used":0}
 
 @app.get("/v1/appointments/list")
-async def appointments_list(clinic: str = Query("demo")):
+async def appointments_list(clinic: str = Query("demo"), key: str = Query("", alias="key")):
     try:
+        ok = await check_clinic_auth_direct(clinic, key)
+        if not ok:
+            return JSONResponse(status_code=401, content={"clinic":clinic,"count":0,"appointments":[],"error":"Invalid clinic key"})
         pool=await get_pool()
         prefix=f"{clinic}_%"
         async with pool.acquire() as con:
@@ -471,8 +602,11 @@ async def appointments_list(clinic: str = Query("demo")):
         return {"clinic":clinic,"count":0,"appointments":[],"error":str(e)}
 
 @app.get("/v1/followups/list")
-async def followups_list(clinic: str = Query("demo")):
+async def followups_list(clinic: str = Query("demo"), key: str = Query("", alias="key")):
     try:
+        ok = await check_clinic_auth_direct(clinic, key)
+        if not ok:
+            return JSONResponse(status_code=401, content={"clinic":clinic,"count":0,"followups":[],"error":"Invalid clinic key"})
         pool=await get_pool()
         prefix=f"{clinic}_%"
         async with pool.acquire() as con:
@@ -510,7 +644,7 @@ async def maintenance():
     except Exception as e: return {"ok":False,"error":str(e)}
 
 @app.get("/demo", response_class=HTMLResponse)
-async def demo(clinic: str = Query("demo"), t: str = Query("")):
+async def demo(clinic: str = Query("demo"), t: str = Query(""), key: str = Query("")):
     if os.path.exists("chat.html"):
         try:
             with open("chat.html","r",encoding="utf-8") as f:
