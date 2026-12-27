@@ -50,6 +50,11 @@ def is_appointment(text: str):
     if re.search(r"\d+\s*(baje|am|pm|:00)", c): return True
     return False
 
+def is_followup_query(text: str):
+    c = text.lower()
+    keys = ["followup","follow up","pain","dard","review","rct ke baad","checkup","baki hai"]
+    return any(k in c for k in keys)
+
 async def get_pool():
     global _pool
     if _pool is not None: return _pool
@@ -269,6 +274,7 @@ async def search_memories(user_id: str, query: str, top_k: int = 5):
     is_last = ("last" in q or "pichli" in q or "pichla" in q or "pichhle" in q)
     is_dawai_q = any(w in q for w in ["dawai","davai","dava","dawa","medicine","deni","dene"])
     is_appt_q = any(w in q for w in ["appointment","kal ","kab aana","next visit","followup","kal aana","appointment kab"])
+    is_follow_q = is_followup_query(query)
     results=[]
     now=datetime.now(timezone.utc)
     for rr in rows_raw:
@@ -300,6 +306,7 @@ async def search_memories(user_id: str, query: str, top_k: int = 5):
         clow = content.lower()
         if is_dawai_q and ("penicillin" in clow or "allergy" in clow): final=final*1.5
         if is_appt_q and ("appointment" in clow or "kal" in clow or "baje" in clow): final=final*1.5
+        if is_follow_q and ("rct" in clow or "dard" in clow or "pain" in clow or "appointment" in clow): final=final*1.5
         results.append({"id":str(d.get("id")),"content":content,"type":rtype,"importance":imp,"similarity":round(sim,3),"final_score":round(final,3),"_final":final})
     results.sort(key=lambda x: x["_final"], reverse=True)
     for x in results: x.pop("_final",None)
@@ -322,6 +329,11 @@ def answer_with_memory(user_id, query, memories):
         if appts:
             others = [m for m in clean if m not in appts]
             return appts + others
+    if is_followup_query(query):
+        foll = [m for m in clean if any(k in m["content"].lower() for k in ["rct","dard","pain","appointment"])]
+        if foll:
+            others = [m for m in clean if m not in foll]
+            return foll + others
     try:
         max_sim = max(float(m.get("similarity",0)) for m in clean)
         if max_sim < 0.35: return None
@@ -336,17 +348,22 @@ async def build_answer(user_id, query, memories):
     is_dawai_q = any(w in qlow for w in ["dawai","davai","dava","dawa","medicine","deni","dene"])
     is_last = ("last" in qlow or "pichli" in qlow or "pichla" in qlow)
     is_appt_q = any(w in qlow for w in ["appointment","kal ","kab aana","next visit","followup","kal aana"])
+    is_follow_q = is_followup_query(query)
     if is_dawai_q:
         for m in clean:
             if "penicillin" in m["content"].lower():
                 return f"WARN: {m['content']}. Ye dawai nahi deni chahiye. Doctor confirm kare. [For Doctor Use Only]"
-    if is_appt_q:
+    if is_appt_q and not is_follow_q:
         for m in clean:
             if "appointment" in m["content"].lower():
                 return f"{m['content']}. Doctor confirm kare. [For Doctor Use Only]"
-        epis = [m for m in clean if m.get("type")=="episodic"]
-        if epis:
-            return f"Appointment: {epis[0]['content']}. Doctor confirm kare. [For Doctor Use Only]"
+    if is_follow_q:
+        for m in clean:
+            cl = m["content"].lower()
+            if "rct" in cl or "dard" in cl or "pain" in cl:
+                return f"Followup: {m['content']}. 3 din baad pain check karo. Doctor confirm kare. [For Doctor Use Only]"
+        if clean:
+            return f"Followup: {clean[0]['content']}. 3 din baad pain check karo. Doctor confirm kare. [For Doctor Use Only]"
     if is_last:
         epis = [m for m in clean if m.get("type")=="episodic"]
         if epis:
@@ -438,7 +455,6 @@ async def chat(d: ChatIn, background: BackgroundTasks):
         print("chat fail:",str(e))
         return {"answer":"Server me dikkat hai. Doctor confirm kare. [For Doctor Use Only]","model":"error","memories_used":0}
 
-# ===== HAATH-2 : dentist list =====
 @app.get("/v1/appointments/list")
 async def appointments_list(clinic: str = Query("demo")):
     try:
@@ -453,6 +469,21 @@ async def appointments_list(clinic: str = Query("demo")):
             return {"clinic":clinic,"count":len(out),"appointments":out}
     except Exception as e:
         return {"clinic":clinic,"count":0,"appointments":[],"error":str(e)}
+
+@app.get("/v1/followups/list")
+async def followups_list(clinic: str = Query("demo")):
+    try:
+        pool=await get_pool()
+        prefix=f"{clinic}_%"
+        async with pool.acquire() as con:
+            try:
+                rows=await con.fetch("SELECT user_id, content, created_at FROM memories WHERE user_id LIKE $1 AND (content ILIKE '%rct%' OR content ILIKE '%dard%' OR content ILIKE '%pain%' OR content ILIKE '%appointment%') AND status='active' ORDER BY created_at DESC LIMIT 20", prefix)
+            except:
+                rows=await con.fetch("SELECT user_id, content, created_at FROM memories WHERE user_id LIKE $1 AND (content ILIKE '%rct%' OR content ILIKE '%dard%') ORDER BY created_at DESC LIMIT 20", prefix)
+            out=[{"patient":r["user_id"],"followup":r["content"]+" | 3 din baad pain check karo","created":str(r["created_at"])} for r in rows]
+            return {"clinic":clinic,"count":len(out),"followups":out}
+    except Exception as e:
+        return {"clinic":clinic,"count":0,"followups":[],"error":str(e)}
 
 @app.post("/v1/maintenance/backfill")
 async def backfill():
