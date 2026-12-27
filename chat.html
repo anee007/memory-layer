@@ -9,6 +9,8 @@
 <hr>
 <button onclick="loadAppts()" style="padding:8px">Kal kaun ayega?</button>
 <pre id="ap" style="background:#eef;padding:12px;white-space:pre-wrap"></pre>
+<button onclick="loadFollow()" style="padding:8px">Followup kaun baki hai?</button>
+<pre id="fl" style="background:#fef3e2;padding:12px;white-space:pre-wrap"></pre>
 <p>For Doctor Use Only - koi alternative dawai suggest nahi hogi</p>
 <script>
 const p=new URLSearchParams(location.search);
@@ -31,5 +33,12 @@ async function loadAppts(){
   const j=await r.json();
   if(!j.appointments || j.appointments.length==0){document.getElementById('ap').innerText='Koi appointment nahi hai';return;}
   document.getElementById('ap').innerText=j.appointments.map(x=>x.patient+' : '+x.appointment).join('\n');
+}
+async function loadFollow(){
+  document.getElementById('fl').innerText='load...';
+  const r=await fetch('/v1/followups/list?clinic='+clinic);
+  const j=await r.json();
+  if(!j.followups || j.followups.length==0){document.getElementById('fl').innerText='Koi followup nahi hai';return;}
+  document.getElementById('fl').innerText=j.followups.map(x=>x.patient+' : '+x.followup).join('\n');
 }
 </script></body></html>
