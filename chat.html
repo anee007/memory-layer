@@ -15,29 +15,32 @@
 <script>
 const p=new URLSearchParams(location.search);
 const clinic=p.get('clinic')||'demo';
+const apikey=p.get('key')||'';
 const userId=clinic+'_ramesh';
 document.getElementById('h').innerText='Memory Demo - '+clinic;
-document.getElementById('u').innerText='user_id: '+userId;
+document.getElementById('u').innerText='user_id: '+userId+(apikey?' | key:ok':' | key:missing');
 async function ask(){
   const q=document.getElementById('q').value;
   document.getElementById('a').innerText='soch raha...';
   try{
-    const r=await fetch('/v1/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({user_id:userId,message:q})});
+    const r=await fetch('/v1/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({user_id:userId,message:q,api_key:apikey})});
     const j=await r.json();
     document.getElementById('a').innerText=j.answer||JSON.stringify(j);
   }catch(e){document.getElementById('a').innerText='Error: Server hang: '+e;}
 }
 async function loadAppts(){
   document.getElementById('ap').innerText='load...';
-  const r=await fetch('/v1/appointments/list?clinic='+clinic);
+  const r=await fetch('/v1/appointments/list?clinic='+clinic+'&key='+encodeURIComponent(apikey));
   const j=await r.json();
+  if(j.error){document.getElementById('ap').innerText='Error: '+j.error;return;}
   if(!j.appointments || j.appointments.length==0){document.getElementById('ap').innerText='Koi appointment nahi hai';return;}
   document.getElementById('ap').innerText=j.appointments.map(x=>x.patient+' : '+x.appointment).join('\n');
 }
 async function loadFollow(){
   document.getElementById('fl').innerText='load...';
-  const r=await fetch('/v1/followups/list?clinic='+clinic);
+  const r=await fetch('/v1/followups/list?clinic='+clinic+'&key='+encodeURIComponent(apikey));
   const j=await r.json();
+  if(j.error){document.getElementById('fl').innerText='Error: '+j.error;return;}
   if(!j.followups || j.followups.length==0){document.getElementById('fl').innerText='Koi followup nahi hai';return;}
   document.getElementById('fl').innerText=j.followups.map(x=>x.patient+' : '+x.followup).join('\n');
 }
